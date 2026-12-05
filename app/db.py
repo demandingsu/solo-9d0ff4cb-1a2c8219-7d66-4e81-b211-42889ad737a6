@@ -52,6 +52,8 @@ CREATE TABLE IF NOT EXISTS bleeding (
     source_take_id TEXT NOT NULL REFERENCES takes(id),
     UNIQUE(segment_id, source_take_id)
 );
+-- 预览沿串音逐条核对时要按“旧声来源”查关系；没有这个索引会扫描整张表。
+CREATE INDEX IF NOT EXISTS idx_bleeding_source ON bleeding(source_take_id);
 
 CREATE TABLE IF NOT EXISTS orders (
     id                TEXT PRIMARY KEY,
@@ -142,6 +144,26 @@ def tx() -> Iterator[sqlite3.Connection]:
         except BaseException:
             conn.execute("ROLLBACK")
             raise
+
+
+@contextmanager
+def snapshot() -> Iterator[sqlite3.Connection]:
+    """Read transaction pinned to one committed database snapshot.
+
+    WAL mode allows this reader to coexist with a writer on another connection:
+    a preview can keep reading its snapshot while a delivery commits on another
+    thread.  Every read inside the block sees the same committed state, so the
+    result never mixes pre- and post-delivery rows.  The next preview starts its
+    own snapshot and sees the updated recordings.
+    """
+    conn = connect()
+    conn.execute("BEGIN")
+    try:
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
 
 
 def rows(sql: str, params: tuple = (), conn: sqlite3.Connection | None = None) -> list[sqlite3.Row]:

@@ -74,7 +74,11 @@ def _is_replaced(take_id: str, conn=None) -> bool:
 # contamination propagation
 # --------------------------------------------------------------------------- #
 
-def plan_replacements(selected: Iterable[str], conn=None) -> Dict[str, Set[str]]:
+def plan_replacements(
+    selected: Iterable[str],
+    conn=None,
+    segment_cache: Dict[str, dict] | None = None,
+) -> Dict[str, Set[str]]:
     """Return {segment_id: {take ids that must be replaced in that segment}}.
 
     Rules
@@ -84,30 +88,60 @@ def plan_replacements(selected: Iterable[str], conn=None) -> Dict[str, Set[str]]
     3. 换下来的当前录音本身也是旧声，会继续沿串音关系往后传（“串到下一段”）。
     已经重录过（当前采用干净补录）的段不再要求重录，链路到此为止；
     已被替换的 take 不再参与传播。BFS 去重，串音成环也不会死循环。
+
+    Reads are demand-driven: only the selected takes, the segments/current takes
+    they touch, and each expanded take's own bleeding rows are fetched (by
+    primary/foreign key), never a full-table scan.  A take that is reached
+    through several paths or a cycle is expanded exactly once.  ``segment_cache``
+    lets the caller reuse the segment rows already read while walking.
     """
     selected = {t for t in selected if t}
     if not selected:
         return {}
-    takes = {r["id"]: dict(r) for r in db.rows("SELECT * FROM takes", conn=conn)}
-    unknown = selected - set(takes)
-    if unknown:
-        raise HTTPException(404, f"unknown take id(s): {sorted(unknown)}")
 
-    segs = {r["id"]: dict(r) for r in db.rows("SELECT * FROM segments", conn=conn)}
+    takes: Dict[str, dict] = {}
+    segs: Dict[str, dict] = segment_cache if segment_cache is not None else {}
+    bleed_targets: Dict[str, List[str]] = {}
+
+    def take_row(tid: str | None) -> dict | None:
+        if not tid:
+            return None
+        if tid not in takes:
+            row = db.one("SELECT * FROM takes WHERE id=?", (tid,), conn)
+            if row is not None:
+                takes[tid] = dict(row)
+        return takes.get(tid)
+
+    def seg_row(seg_id: str) -> dict:
+        if seg_id not in segs:
+            segs[seg_id] = dict(db.one("SELECT * FROM segments WHERE id=?", (seg_id,), conn))
+        return segs[seg_id]
+
+    def bleed_segments(tid: str) -> List[str]:
+        """Segments that this (still-live) take bleeds into.  Looked up per take."""
+        if tid not in bleed_targets:
+            bleed_targets[tid] = [
+                r["segment_id"]
+                for r in db.rows(
+                    "SELECT b.segment_id FROM bleeding b"
+                    " JOIN takes t ON t.id=b.source_take_id"
+                    " WHERE b.source_take_id=? AND t.is_replaced=0 ORDER BY b.id",
+                    (tid,), conn,
+                )
+            ]
+        return bleed_targets[tid]
+
+    unknown = sorted(t for t in selected if take_row(t) is None)
+    if unknown:
+        raise HTTPException(404, f"unknown take id(s): {unknown}")
 
     def open_current(seg_id: str) -> str | None:
         """Current take that still needs to be replaced (None if already re-recorded)."""
-        cur = segs[seg_id]["current_take_id"]
-        row = takes.get(cur)
+        cur = seg_row(seg_id)["current_take_id"]
+        row = take_row(cur)
         if row is None or row["is_replaced"] or row["origin"] == "redub":
             return None
         return cur
-
-    bleed_by_source: Dict[str, List[str]] = defaultdict(list)
-    for r in db.rows("SELECT segment_id, source_take_id FROM bleeding", conn=conn):
-        src = takes.get(r["source_take_id"])
-        if src and not src["is_replaced"]:
-            bleed_by_source[r["source_take_id"]].append(r["segment_id"])
 
     hits: Dict[str, Set[str]] = defaultdict(set)
     queue: deque[str] = deque()
@@ -132,7 +166,7 @@ def plan_replacements(selected: Iterable[str], conn=None) -> Dict[str, Set[str]]
         if tid in expanded:
             continue
         expanded.add(tid)
-        for seg_id in bleed_by_source.get(tid, ()):
+        for seg_id in bleed_segments(tid):
             cur = open_current(seg_id)
             if cur is None:
                 continue                 # 该段已重录干净，串音链路终止
@@ -140,16 +174,16 @@ def plan_replacements(selected: Iterable[str], conn=None) -> Dict[str, Set[str]]
     return dict(hits)
 
 
-def _seg_sort_key(seg_id: str):
-    seg = db.one("SELECT recording_id, seq FROM segments WHERE id=?", (seg_id,))
-    return (seg["recording_id"], seg["seq"]) if seg else (seg_id, 0)
-
-
-def build_lines(selected: Iterable[str], order_id: str) -> List[dict]:
-    hits = plan_replacements(selected)
+def build_lines(selected: Iterable[str], order_id: str, conn=None) -> List[dict]:
+    segs: Dict[str, dict] = {}
+    hits = plan_replacements(selected, conn=conn, segment_cache=segs)
+    keyed = []
+    for seg_id, target_ids in hits.items():
+        seg = segs.get(seg_id) or db.one("SELECT * FROM segments WHERE id=?", (seg_id,), conn)
+        key = (seg["recording_id"], seg["seq"]) if seg else (seg_id, 0)
+        keyed.append((key, seg_id, target_ids, seg))
     lines = []
-    for seg_id, target_ids in sorted(hits.items(), key=lambda kv: _seg_sort_key(kv[0])):
-        seg = db.one("SELECT * FROM segments WHERE id=?", (seg_id,))
+    for _key, seg_id, target_ids, seg in sorted(keyed, key=lambda kv: kv[0]):
         lines.append({
             "id": item_id(order_id, seg_id),
             "segment_id": seg_id,
@@ -161,7 +195,11 @@ def build_lines(selected: Iterable[str], order_id: str) -> List[dict]:
 
 
 def preview_order(selected: Iterable[str], order_id: str = "PREVIEW") -> dict:
-    lines = build_lines(selected, order_id)
+    # One read transaction = one committed snapshot: the bleed closure, the
+    # target takes and the character/line data all come from the same state,
+    # even if a delivery commits while this preview is still reading.
+    with db.snapshot() as conn:
+        lines = build_lines(selected, order_id, conn=conn)
     return {"items": lines, "count": len(lines), "segment_ids": [l["segment_id"] for l in lines]}
 
 
@@ -305,7 +343,7 @@ def create_order(body) -> dict:
     with db.tx() as conn:
         if db.one("SELECT 1 FROM orders WHERE id=?", (body.id,), conn):
             raise HTTPException(409, f"order {body.id} exists")
-        lines = build_lines(body.selected_take_ids, body.id)
+        lines = build_lines(body.selected_take_ids, body.id, conn=conn)
         if not lines:
             raise HTTPException(400, "选中录音已经全部换掉，没有需要补录的段")
         conn.execute(
@@ -356,16 +394,29 @@ def _required_items(order_id: str, conn) -> tuple[List[dict], List[str]]:
     Returns (required, skipped_item_ids).
     """
     order = db.one("SELECT * FROM orders WHERE id=?", (order_id,), conn)
-    closure = plan_replacements(split_ids(order["selected_take_ids"]), conn=conn)
+    segs: Dict[str, dict] = {}
+    closure = plan_replacements(
+        split_ids(order["selected_take_ids"]), conn=conn, segment_cache=segs
+    )
     stored = {
         it["segment_id"]: it for it in _items(order_id) if not it["superseded"]
     }
 
     required: List[dict] = []
     skipped: List[str] = []
-    seg_ids = sorted(set(closure) | set(stored), key=_seg_sort_key)
+
+    def seg_row(seg_id: str) -> dict:
+        if seg_id not in segs:
+            segs[seg_id] = dict(db.one("SELECT * FROM segments WHERE id=?", (seg_id,), conn))
+        return segs[seg_id]
+
+    def sort_key(seg_id: str):
+        seg = segs.get(seg_id) or seg_row(seg_id)
+        return (seg["recording_id"], seg["seq"]) if seg else (seg_id, 0)
+
+    seg_ids = sorted(set(closure) | set(stored), key=sort_key)
     for seg_id in seg_ids:
-        seg = db.one("SELECT * FROM segments WHERE id=?", (seg_id,), conn)
+        seg = seg_row(seg_id)
         it = stored.get(seg_id)
         targets = set(closure.get(seg_id, set()))
         if it:

@@ -74,3 +74,45 @@ def test_import_recording_endpoint(client):
     r = client.post("/recordings", json=payload)
     assert r.status_code == 200
     assert r.json()["segments"][1]["bleeding"] == ["C-01"]
+
+
+def test_preview_http_shape_order_and_unknown_404(client):
+    r = client.post("/orders/preview", json={"selected_take_ids": ["A-01"]})
+    assert r.status_code == 200
+    body = r.json()
+    assert set(body) == {"items", "count", "segment_ids"}
+    assert body["count"] == 4
+    # 行序按 档案 id + 段号
+    assert body["segment_ids"] == [
+        "REC-A-S001", "REC-A-S002", "REC-A-S003", "REC-B-S003",
+    ]
+    assert [i["id"] for i in body["items"]] == [
+        "PREVIEW-REC-A-S001", "PREVIEW-REC-A-S002",
+        "PREVIEW-REC-A-S003", "PREVIEW-REC-B-S003",
+    ]
+    assert body["items"][2]["target_take_ids"] == ["A-03"]
+    assert set(body["items"][0]) == {
+        "id", "segment_id", "character", "line", "target_take_ids"}
+
+    r = client.post("/orders/preview", json={"selected_take_ids": ["NOPE-9"]})
+    assert r.status_code == 404
+
+
+def test_preview_while_order_can_still_be_submitted(client):
+    """预览不占用写锁：预览后立刻生成补录单仍成功；交付后的预览按新档案算。"""
+    assert client.post("/orders/preview", json={
+        "selected_take_ids": ["A-01"]}).status_code == 200
+    assert client.post("/orders", json={
+        "id": "ADUB-P", "selected_take_ids": ["A-01"]}).status_code == 200
+
+    client.post("/orders/ADUB-1/deliver", json={"items": [
+        {"item_id": "ADUB-1-REC-A-S001", "delivered_take_id": "D-A01"},
+        {"item_id": "ADUB-1-REC-A-S002", "delivered_take_id": "D-A02"},
+        {"item_id": "ADUB-1-REC-A-S003", "delivered_take_id": "D-A03"},
+        {"item_id": "ADUB-1-REC-B-S003", "delivered_take_id": "D-B03"}]})
+    # A-01 已被干净补录替换：再选它没有要补的段
+    r = client.post("/orders/preview", json={"selected_take_ids": ["A-01"]})
+    assert r.json()["items"] == [] and r.json()["count"] == 0
+    # B-01 的链路在已被换干净的 B-S003 处终止，只剩 B-S001 / B-S002
+    r = client.post("/orders/preview", json={"selected_take_ids": ["B-01"]})
+    assert r.json()["segment_ids"] == ["REC-B-S001", "REC-B-S002"]

@@ -92,7 +92,7 @@ class PreviewIn(BaseModel):
     selected_take_ids: List[str]
 
 
-@app.post("/orders/preview", tags=["补录单"], summary="预览选中原录音会牵连哪些段")
+@app.post("/orders/preview", tags=["补录单"], summary="预览选中原录音会牵连哪些段（按需读取、单一快照）")
 def preview_order(body: PreviewIn):
     return service.preview_order(body.selected_take_ids)
 
