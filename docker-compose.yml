@@ -1,0 +1,14 @@
+services:
+  adub:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      ADUB_DB: /data/adub.sqlite3
+      ADUB_AUTOSEED: "1"
+    volumes:
+      - adub-data:/data
+    restart: unless-stopped
+
+volumes:
+  adub-data:
